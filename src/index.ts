@@ -1,0 +1,968 @@
+/**
+ * @vibecontrols/vibe-plugin-session-terminal
+ *
+ * Direct-ttyd session provider — a *plain* terminal with NO multiplexer
+ * (no tmux / wezterm / zellij) and NO persisted session. `startTerminal`
+ * spawns `ttyd` wrapping the login shell directly, so:
+ *   - text selection is native xterm selection (drag-to-select / copy works
+ *     like iTerm2 — there is no tmux mouse mode to intercept the drag), and
+ *   - the session is ephemeral: there is no daemon to reattach to, so closing
+ *     ttyd ends the shell. This is the "just open a terminal" mode.
+ *
+ * Selected by the backend when a session's `terminalProvider` resolves to
+ * `session-terminal` (the workspace svc maps `SessionType.TERMINAL` to it).
+ */
+import { Elysia } from "elysia";
+import type {
+  HostServices,
+  ProfileContext,
+  VibePlugin,
+  VibePluginFactory,
+} from "@vibecontrols/plugin-sdk/contract";
+import { createLifecycleHooks } from "@vibecontrols/plugin-sdk/lifecycle";
+import { TypedStore } from "@vibecontrols/plugin-sdk/storage";
+import {
+  findAvailablePort,
+  gracefulKill,
+  isProcessAlive,
+  sleep,
+} from "@vibecontrols/plugin-sdk/subprocess";
+import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
+import { TelemetryEmitter } from "@vibecontrols/plugin-sdk/telemetry";
+import { ProviderRegistry } from "@vibecontrols/plugin-sdk/providers";
+import {
+  installBinary,
+  resolveBinary,
+  type BinaryDownload,
+  type ToolPlatform,
+} from "@vibecontrols/plugin-sdk/install";
+
+// ---------------------------------------------------------------------------
+// Plugin-local types (session domain — structurally compatible with the
+// session-manager SessionProvider contract; each provider keeps its own copy)
+// ---------------------------------------------------------------------------
+
+type SessionStatus = "active" | "inactive" | "terminated" | "error";
+
+interface SessionConfig {
+  id?: string;
+  name: string;
+  command?: string;
+  workingDirectory?: string;
+  environment?: Record<string, string>;
+  shell?: string;
+  size?: { cols: number; rows: number };
+  projectId?: string;
+  /** Ignored by this provider — there is no provider-native session to attach to. */
+  externalName?: string;
+}
+
+interface TerminalInfo {
+  url: string;
+  port: number;
+  pid: number;
+  host?: string;
+  wsPath?: string;
+  subprotocols?: string[];
+}
+
+interface SessionInfo {
+  id: string;
+  name: string;
+  status: SessionStatus;
+  provider: string;
+  command?: string;
+  workingDirectory?: string;
+  pid?: number;
+  projectId?: string;
+  createdAt: string;
+  updatedAt?: string;
+  terminal?: TerminalInfo;
+  metadata?: Record<string, unknown>;
+}
+
+interface HealthCheckResult {
+  ok: boolean;
+  sessions: number;
+  terminals: number;
+  message?: string;
+}
+
+interface SystemSessionInfo {
+  id: string;
+  name: string;
+  windows: number;
+  attached: boolean;
+  createdAt?: string;
+}
+
+interface SystemTerminalInfo {
+  pid: number;
+  port: number;
+  sessionId?: string;
+}
+
+interface SessionProviderCapabilities {
+  provider: string;
+  features: {
+    mouse: boolean;
+    resize: boolean;
+    capture: boolean;
+    webTerminal: boolean;
+    splitPanes: boolean;
+    tabs: boolean;
+    scrollback: boolean;
+    clipboard: boolean;
+    search: boolean;
+  };
+  platform: string[];
+}
+
+interface SessionProvider {
+  readonly name: string;
+  create(config: SessionConfig): Promise<SessionInfo>;
+  terminate(sessionId: string): Promise<void>;
+  getInfo(sessionId: string): Promise<SessionInfo | null>;
+  list(): Promise<SessionInfo[]>;
+  sendCommand(sessionId: string, command: string): Promise<void>;
+  sendKeys(sessionId: string, keys: string): Promise<void>;
+  sendInterrupt(sessionId: string): Promise<void>;
+  captureOutput(sessionId: string): Promise<string>;
+  rename(sessionId: string, newName: string): Promise<void>;
+  toggleMouse(sessionId: string): Promise<boolean>;
+  getTerminationStatus(
+    sessionId: string,
+  ): Promise<{ terminated: boolean; exists: boolean }>;
+  getTerminalInfo(sessionId: string): Promise<TerminalInfo | null>;
+  startTerminal(sessionId: string, port?: number): Promise<TerminalInfo>;
+  stopTerminal(sessionId: string): Promise<void>;
+  listSystemSessions(): Promise<SystemSessionInfo[]>;
+  listSystemTerminals(): Promise<SystemTerminalInfo[]>;
+  bulkKillSystemSessions(
+    sessionIds: string[],
+  ): Promise<{ killed: number; failed: number }>;
+  bulkKillSystemTerminals(
+    pids: number[],
+  ): Promise<{ killed: number; failed: number }>;
+  healthCheck(): Promise<HealthCheckResult>;
+  getSessionsByProject(projectId: string): Promise<SessionInfo[]>;
+  cleanup(): Promise<{ cleaned: number }>;
+
+  // Core agent interface aliases (routes use these names)
+  get(sessionId: string): Promise<SessionInfo | null>;
+  kill(sessionId: string): Promise<void>;
+  interrupt(sessionId: string): Promise<void>;
+  capture(
+    sessionId: string,
+    options?: { lines?: number; pane?: string },
+  ): Promise<string>;
+  resize(sessionId: string, cols: number, rows: number): Promise<void>;
+  listSystem(): Promise<SystemSessionInfo[]>;
+  killSystem(sessionId: string): Promise<void>;
+  killSystemTerminal(pid: number): Promise<void>;
+
+  getCapabilities?(): SessionProviderCapabilities;
+}
+
+/** Persisted terminal handle keyed by session id. */
+interface PersistedTerminal {
+  pid: number;
+  port: number;
+}
+
+// ---------------------------------------------------------------------------
+// ttyd binary resolution (mirrors the tmux/wezterm providers)
+// ---------------------------------------------------------------------------
+
+const TTYD_DOWNLOADS: Partial<Record<ToolPlatform, BinaryDownload>> = {
+  "linux-x64": {
+    url: "https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.x86_64",
+    archive: "raw",
+  },
+  "linux-arm64": {
+    url: "https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.aarch64",
+    archive: "raw",
+  },
+  "win32-x64": {
+    url: "https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.win32.exe",
+    archive: "raw",
+  },
+};
+
+function ttydManualInstall(): string {
+  if (process.platform === "darwin")
+    return "Install ttyd with: brew install ttyd";
+  if (process.platform === "win32")
+    return "Install ttyd from https://github.com/tsl0922/ttyd/releases";
+  return "Install ttyd with your package manager (e.g. apt install ttyd) or from https://github.com/tsl0922/ttyd/releases";
+}
+
+/**
+ * Resolve, or auto-install, the ttyd binary. Prefers the provider-managed
+ * cache (absolute path), then PATH, otherwise downloads the static binary.
+ * Resolving up front makes a missing binary an actionable error instead of an
+ * opaque ENOENT raised only after the session was created on the agent.
+ */
+async function ensureTtydBinary(log?: BoundLogger): Promise<string> {
+  const existing = resolveBinary("ttyd");
+  if (existing) return existing;
+
+  log?.info("ttyd not found — attempting auto-install");
+  try {
+    const installed = await installBinary({
+      name: "ttyd",
+      downloads: TTYD_DOWNLOADS,
+      versionMatcher: "ttyd version",
+      log: {
+        info: (msg) => log?.info(msg),
+        warn: (msg) => log?.warn(msg),
+        error: (msg) => log?.error(msg),
+      },
+    });
+    log?.info("ttyd auto-installed", { path: installed });
+    return installed;
+  } catch (err) {
+    const cause = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `ttyd is not available and auto-install failed. ${ttydManualInstall()}. Cause: ${cause}`,
+      { cause: err },
+    );
+  }
+}
+
+const TTYD_HOST = "127.0.0.1";
+const TTYD_WS_PATH = "/ws";
+const TTYD_SUBPROTOCOLS: readonly string[] = ["tty"];
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+const PLUGIN_NAME = "session-terminal";
+const PLUGIN_VERSION = "2026.608.1";
+const PROVIDER_NAME = "session-terminal";
+const STORAGE_NAMESPACE = "session-terminal";
+const STORAGE_KEY_SESSIONS = "sessions";
+const STORAGE_KEY_TERMINALS = "terminals";
+const TTYD_BASE_PORT = 7881;
+const TTYD_PORT_RANGE = 200;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function generateId(): string {
+  const bytes = new Uint8Array(4);
+  crypto.getRandomValues(bytes);
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function nowISO(): string {
+  return new Date().toISOString();
+}
+
+/** Resolve the login shell to spawn for a session. */
+function resolveShell(configured?: string): string {
+  if (configured && configured.trim()) return configured.trim();
+  if (process.platform === "win32")
+    return process.env.COMSPEC || "powershell.exe";
+  return process.env.SHELL || "/bin/bash";
+}
+
+/**
+ * Build the command ttyd wraps. With no command we spawn an interactive login
+ * shell. With a command we run it and then drop into an interactive shell so
+ * the terminal stays usable after the command finishes (matching how the other
+ * providers behave). Windows just runs the shell.
+ */
+function buildShellInvocation(shell: string, command?: string): string[] {
+  if (!command || !command.trim()) {
+    return process.platform === "win32" ? [shell] : [shell, "-l"];
+  }
+  if (process.platform === "win32")
+    return [shell, "-NoExit", "-Command", command];
+  return [shell, "-lc", `${command}; exec ${shell} -l`];
+}
+
+// ---------------------------------------------------------------------------
+// Provider
+// ---------------------------------------------------------------------------
+
+class TerminalSessionProvider implements SessionProvider {
+  readonly name = PROVIDER_NAME;
+
+  private log: BoundLogger = new BoundLogger(undefined, PLUGIN_NAME);
+  private sessionsStore: TypedStore<SessionInfo[]> | null = null;
+  private terminalsStore: TypedStore<Record<string, PersistedTerminal>> | null =
+    null;
+
+  /** In-memory ttyd PIDs keyed by session id. */
+  private ttydPids: Map<string, number> = new Map();
+  /** In-memory ttyd ports keyed by session id. */
+  private ttydPorts: Map<string, number> = new Map();
+
+  // -- lifecycle ----------------------------------------------------------
+
+  async init(services: HostServices): Promise<void> {
+    this.log = new BoundLogger(services.logger, PLUGIN_NAME);
+
+    if (services.storage) {
+      this.sessionsStore = new TypedStore<SessionInfo[]>(
+        services.storage,
+        STORAGE_NAMESPACE,
+        STORAGE_KEY_SESSIONS,
+        services.logger,
+        PLUGIN_NAME,
+      );
+      this.terminalsStore = new TypedStore<Record<string, PersistedTerminal>>(
+        services.storage,
+        STORAGE_NAMESPACE,
+        STORAGE_KEY_TERMINALS,
+        services.logger,
+        PLUGIN_NAME,
+      );
+    }
+
+    this.log.info("TerminalSessionProvider initialising", {
+      provider: this.name,
+    });
+
+    try {
+      const path = resolveBinary("ttyd");
+      if (path) this.log.info("ttyd detected", { path });
+      else
+        this.log.warn("ttyd not found — will auto-install on first terminal");
+    } catch {
+      /* non-fatal */
+    }
+
+    await this.reconcile();
+    this.log.info("TerminalSessionProvider ready");
+  }
+
+  async shutdown(context?: { reason: "reload" | "shutdown" }): Promise<void> {
+    if (context?.reason === "reload") {
+      this.log.info("Hot-reload: preserving ttyd processes");
+      await this.persistTerminals();
+      this.ttydPids.clear();
+      this.ttydPorts.clear();
+      return;
+    }
+    this.log.info("TerminalSessionProvider shutting down — stopping terminals");
+    const stops: Promise<void>[] = [];
+    for (const [sessionId] of this.ttydPids)
+      stops.push(this.stopTerminal(sessionId));
+    await Promise.allSettled(stops);
+    try {
+      await this.terminalsStore?.delete();
+    } catch {
+      /* ignore */
+    }
+    this.log.info("TerminalSessionProvider shutdown complete");
+  }
+
+  async nuke(): Promise<{ terminalsReaped: number }> {
+    this.log.info("TerminalSessionProvider nuke — reaping spawned terminals");
+    const tracked = [...this.ttydPids.keys()];
+    let terminalsReaped = 0;
+    await Promise.allSettled(
+      tracked.map(async (sessionId) => {
+        const pid = this.ttydPids.get(sessionId);
+        await this.stopTerminal(sessionId);
+        if (pid !== undefined) terminalsReaped++;
+      }),
+    );
+    try {
+      await this.sessionsStore?.delete();
+      await this.terminalsStore?.delete();
+    } catch {
+      /* ignore */
+    }
+    return { terminalsReaped };
+  }
+
+  // -- storage helpers ----------------------------------------------------
+
+  private async loadSessions(): Promise<SessionInfo[]> {
+    if (!this.sessionsStore) return [];
+    return (await this.sessionsStore.get()) ?? [];
+  }
+
+  private async saveSessions(sessions: SessionInfo[]): Promise<void> {
+    await this.sessionsStore?.set(sessions);
+  }
+
+  private async saveSession(session: SessionInfo): Promise<void> {
+    const sessions = await this.loadSessions();
+    const idx = sessions.findIndex((s) => s.id === session.id);
+    if (idx >= 0) sessions[idx] = session;
+    else sessions.push(session);
+    await this.saveSessions(sessions);
+  }
+
+  private async persistTerminals(): Promise<void> {
+    if (!this.terminalsStore) return;
+    const record: Record<string, PersistedTerminal> = {};
+    for (const [sessionId, pid] of this.ttydPids) {
+      const port = this.ttydPorts.get(sessionId);
+      if (port !== undefined) record[sessionId] = { pid, port };
+    }
+    await this.terminalsStore.set(record);
+  }
+
+  /** Drop persisted terminal handles whose ttyd process is no longer alive. */
+  private async reconcile(): Promise<void> {
+    const persisted = (await this.terminalsStore?.get()) ?? {};
+    for (const [sessionId, t] of Object.entries(persisted)) {
+      if (t && typeof t.pid === "number" && isProcessAlive(t.pid)) {
+        this.ttydPids.set(sessionId, t.pid);
+        this.ttydPorts.set(sessionId, t.port);
+      }
+    }
+    await this.persistTerminals();
+  }
+
+  private async requireSession(sessionId: string): Promise<SessionInfo> {
+    const session = await this.getInfo(sessionId);
+    if (!session) throw new Error(`Session not found: ${sessionId}`);
+    return session;
+  }
+
+  private getRunningTerminalInfo(sessionId: string): TerminalInfo | null {
+    const pid = this.ttydPids.get(sessionId);
+    const port = this.ttydPorts.get(sessionId);
+    if (pid === undefined || port === undefined) return null;
+    if (!isProcessAlive(pid)) {
+      this.ttydPids.delete(sessionId);
+      this.ttydPorts.delete(sessionId);
+      return null;
+    }
+    return {
+      url: `http://localhost:${port}`,
+      port,
+      pid,
+      host: TTYD_HOST,
+      wsPath: TTYD_WS_PATH,
+      subprotocols: [...TTYD_SUBPROTOCOLS],
+    };
+  }
+
+  // -- SessionProvider: lifecycle ----------------------------------------
+
+  async create(config: SessionConfig): Promise<SessionInfo> {
+    const id = config.id?.trim() || generateId();
+    const existing = await this.getInfo(id);
+    if (existing) {
+      this.log.debug("create: session already exists, returning", { id });
+      return existing;
+    }
+    const session: SessionInfo = {
+      id,
+      name: config.name,
+      status: "inactive",
+      provider: this.name,
+      command: config.command,
+      workingDirectory: config.workingDirectory,
+      projectId: config.projectId,
+      createdAt: nowISO(),
+      metadata: {
+        shell: resolveShell(config.shell),
+        environment: config.environment ?? {},
+      },
+    };
+    await this.saveSession(session);
+    this.log.info("Terminal session created", { id, name: session.name });
+    return session;
+  }
+
+  async terminate(sessionId: string): Promise<void> {
+    await this.stopTerminal(sessionId);
+    const sessions = await this.loadSessions();
+    await this.saveSessions(sessions.filter((s) => s.id !== sessionId));
+    this.log.info("Terminal session terminated", { sessionId });
+  }
+
+  async getInfo(sessionId: string): Promise<SessionInfo | null> {
+    const sessions = await this.loadSessions();
+    return sessions.find((s) => s.id === sessionId) ?? null;
+  }
+
+  async list(): Promise<SessionInfo[]> {
+    return this.loadSessions();
+  }
+
+  async getSessionsByProject(projectId: string): Promise<SessionInfo[]> {
+    return (await this.loadSessions()).filter((s) => s.projectId === projectId);
+  }
+
+  // -- SessionProvider: terminal (ttyd) ----------------------------------
+
+  async startTerminal(sessionId: string, port?: number): Promise<TerminalInfo> {
+    const session = await this.requireSession(sessionId);
+
+    const existing = this.getRunningTerminalInfo(sessionId);
+    if (existing) {
+      this.log.debug("Terminal already running", { sessionId, ...existing });
+      return existing;
+    }
+
+    const inUsePorts = [...this.ttydPorts.values()];
+    const scanStart = inUsePorts.length
+      ? Math.max(TTYD_BASE_PORT, Math.max(...inUsePorts) + 1)
+      : TTYD_BASE_PORT;
+    const assignedPort =
+      port ?? (await findAvailablePort(scanStart, TTYD_PORT_RANGE));
+
+    const shell = resolveShell(
+      (session.metadata?.shell as string | undefined) ?? undefined,
+    );
+    const invocation = buildShellInvocation(shell, session.command);
+
+    const ttydEnv: Record<string, string | undefined> = { ...process.env };
+    ttydEnv.VIBECONTROLS_PROVIDER = "terminal";
+    // Strip any inherited multiplexer markers so the plain shell doesn't think
+    // it is running inside tmux/wezterm/zellij/screen.
+    for (const v of [
+      "TMUX",
+      "TMUX_PANE",
+      "WEZTERM_PANE",
+      "WEZTERM_UNIX_SOCKET",
+      "STY",
+      "WINDOW",
+      "ZELLIJ",
+      "ZELLIJ_SESSION_NAME",
+      "ZELLIJ_PANE_ID",
+    ]) {
+      if (v in ttydEnv) delete ttydEnv[v];
+    }
+    const sessionEnv = (session.metadata?.environment ?? {}) as Record<
+      string,
+      string
+    >;
+    for (const [k, val] of Object.entries(sessionEnv)) ttydEnv[k] = val;
+
+    const ttydCmd = await ensureTtydBinary(this.log);
+
+    this.log.info("Starting ttyd terminal (direct shell)", {
+      sessionId,
+      port: assignedPort,
+      shell,
+    });
+
+    const child = Bun.spawn(
+      [
+        ttydCmd,
+        "-i",
+        TTYD_HOST,
+        "-t",
+        "fontSize=14",
+        "-t",
+        `theme={"background":"#1e1e1e","foreground":"#cccccc"}`,
+        "--writable",
+        "--port",
+        String(assignedPort),
+        ...invocation,
+      ],
+      {
+        stdout: "ignore",
+        stderr: "pipe",
+        stdin: "ignore",
+        env: ttydEnv as Record<string, string>,
+        cwd: session.workingDirectory || undefined,
+      },
+    );
+
+    if (!child.pid) throw new Error("Failed to start ttyd — no PID returned");
+
+    let ttydStderr = "";
+    const stderrStream = child.stderr as ReadableStream<Uint8Array> | undefined;
+    if (stderrStream && typeof stderrStream.getReader === "function") {
+      void (async () => {
+        try {
+          const reader = stderrStream.getReader();
+          const dec = new TextDecoder();
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (ttydStderr.length < 4096)
+              ttydStderr += dec.decode(value, { stream: true });
+          }
+        } catch {
+          /* stream closed */
+        }
+      })();
+    }
+
+    await sleep(500);
+    if (child.exitCode !== null || !isProcessAlive(child.pid)) {
+      const detail = ttydStderr.trim().slice(0, 300) || "no stderr captured";
+      this.log.error("ttyd exited immediately after launch", {
+        sessionId,
+        port: assignedPort,
+        exitCode: child.exitCode,
+        stderr: detail,
+      });
+      throw new Error(
+        `ttyd exited immediately (code ${child.exitCode ?? "unknown"}) on port ${assignedPort} running "${shell}": ${detail}`,
+      );
+    }
+
+    this.ttydPids.set(sessionId, child.pid);
+    this.ttydPorts.set(sessionId, assignedPort);
+    await this.persistTerminals();
+
+    const terminalInfo: TerminalInfo = {
+      url: `http://localhost:${assignedPort}`,
+      port: assignedPort,
+      pid: child.pid,
+      host: TTYD_HOST,
+      wsPath: TTYD_WS_PATH,
+      subprotocols: [...TTYD_SUBPROTOCOLS],
+    };
+
+    session.terminal = terminalInfo;
+    session.status = "active";
+    session.pid = child.pid;
+    session.updatedAt = nowISO();
+    await this.saveSession(session);
+
+    this.log.info("ttyd terminal started", {
+      sessionId,
+      port: assignedPort,
+      pid: child.pid,
+    });
+    return terminalInfo;
+  }
+
+  async stopTerminal(sessionId: string): Promise<void> {
+    const pid = this.ttydPids.get(sessionId);
+    if (pid === undefined) {
+      this.log.debug("No ttyd process for session", { sessionId });
+      return;
+    }
+    this.log.info("Stopping ttyd terminal", { sessionId, pid });
+    await gracefulKill(pid);
+    this.ttydPids.delete(sessionId);
+    this.ttydPorts.delete(sessionId);
+    await this.persistTerminals();
+
+    const session = await this.getInfo(sessionId);
+    if (session) {
+      session.terminal = undefined;
+      session.status = "inactive";
+      session.pid = undefined;
+      session.updatedAt = nowISO();
+      await this.saveSession(session);
+    }
+    this.log.info("ttyd terminal stopped", { sessionId });
+  }
+
+  async getTerminalInfo(sessionId: string): Promise<TerminalInfo | null> {
+    return this.getRunningTerminalInfo(sessionId);
+  }
+
+  async getTerminationStatus(
+    sessionId: string,
+  ): Promise<{ terminated: boolean; exists: boolean }> {
+    const session = await this.getInfo(sessionId);
+    if (!session) return { terminated: true, exists: false };
+    const running = this.getRunningTerminalInfo(sessionId) !== null;
+    return { terminated: !running, exists: true };
+  }
+
+  // -- SessionProvider: control ops (not applicable without a multiplexer) -
+
+  async rename(sessionId: string, newName: string): Promise<void> {
+    const session = await this.requireSession(sessionId);
+    session.name = newName;
+    session.updatedAt = nowISO();
+    await this.saveSession(session);
+  }
+
+  // ttyd/xterm negotiates resize over the websocket directly; there is no
+  // server-side PTY size to set for a direct terminal.
+  async resize(
+    _sessionId: string,
+    _cols: number,
+    _rows: number,
+  ): Promise<void> {
+    /* no-op: handled client-side by xterm over the ttyd websocket */
+  }
+
+  // No multiplexer → no mouse mode to toggle. Native browser selection is
+  // always available; report mouse capture as off.
+  async toggleMouse(_sessionId: string): Promise<boolean> {
+    return false;
+  }
+
+  // A direct terminal has no out-of-band channel to inject keystrokes or scrape
+  // scrollback (that is a multiplexer feature). These are intentionally
+  // unsupported rather than silently no-op so agent-driven callers get a clear
+  // signal to use a tmux/wezterm/zellij session instead.
+  async sendCommand(_sessionId: string, _command: string): Promise<void> {
+    throw new Error(
+      "sendCommand is not supported by the direct-terminal provider (no multiplexer). Use a tmux/wezterm/zellij session for programmatic input.",
+    );
+  }
+
+  async sendKeys(_sessionId: string, _keys: string): Promise<void> {
+    throw new Error(
+      "sendKeys is not supported by the direct-terminal provider (no multiplexer).",
+    );
+  }
+
+  async sendInterrupt(_sessionId: string): Promise<void> {
+    throw new Error(
+      "sendInterrupt is not supported by the direct-terminal provider (no multiplexer).",
+    );
+  }
+
+  async captureOutput(_sessionId: string): Promise<string> {
+    return "";
+  }
+
+  // -- SessionProvider: system ops ---------------------------------------
+
+  async listSystemSessions(): Promise<SystemSessionInfo[]> {
+    // No daemon sessions exist for a direct terminal.
+    return [];
+  }
+
+  async listSystemTerminals(): Promise<SystemTerminalInfo[]> {
+    const out: SystemTerminalInfo[] = [];
+    for (const [sessionId, pid] of this.ttydPids) {
+      const port = this.ttydPorts.get(sessionId);
+      if (port !== undefined && isProcessAlive(pid))
+        out.push({ pid, port, sessionId });
+    }
+    return out;
+  }
+
+  async bulkKillSystemSessions(
+    sessionIds: string[],
+  ): Promise<{ killed: number; failed: number }> {
+    let killed = 0;
+    let failed = 0;
+    for (const id of sessionIds) {
+      try {
+        await this.terminate(id);
+        killed++;
+      } catch {
+        failed++;
+      }
+    }
+    return { killed, failed };
+  }
+
+  async bulkKillSystemTerminals(
+    pids: number[],
+  ): Promise<{ killed: number; failed: number }> {
+    let killed = 0;
+    let failed = 0;
+    for (const pid of pids) {
+      try {
+        await gracefulKill(pid);
+        killed++;
+      } catch {
+        failed++;
+      }
+    }
+    return { killed, failed };
+  }
+
+  async healthCheck(): Promise<HealthCheckResult> {
+    const sessions = (await this.loadSessions()).length;
+    let ok = true;
+    let message: string | undefined;
+    try {
+      if (!resolveBinary("ttyd")) {
+        ok = false;
+        message = "ttyd not installed (will auto-install on first terminal)";
+      }
+    } catch {
+      /* ignore */
+    }
+    return { ok, sessions, terminals: this.ttydPids.size, message };
+  }
+
+  async cleanup(): Promise<{ cleaned: number }> {
+    let cleaned = 0;
+    for (const [sessionId, pid] of [...this.ttydPids]) {
+      if (!isProcessAlive(pid)) {
+        this.ttydPids.delete(sessionId);
+        this.ttydPorts.delete(sessionId);
+        const session = await this.getInfo(sessionId);
+        if (session) {
+          session.terminal = undefined;
+          session.status = "inactive";
+          session.pid = undefined;
+          await this.saveSession(session);
+        }
+        cleaned++;
+      }
+    }
+    if (cleaned) await this.persistTerminals();
+    return { cleaned };
+  }
+
+  // -- aliases used by the agent routes ----------------------------------
+
+  async get(sessionId: string): Promise<SessionInfo | null> {
+    return this.getInfo(sessionId);
+  }
+
+  async kill(sessionId: string): Promise<void> {
+    return this.terminate(sessionId);
+  }
+
+  async interrupt(sessionId: string): Promise<void> {
+    return this.sendInterrupt(sessionId);
+  }
+
+  async capture(
+    sessionId: string,
+    _options?: { lines?: number; pane?: string },
+  ): Promise<string> {
+    return this.captureOutput(sessionId);
+  }
+
+  async listSystem(): Promise<SystemSessionInfo[]> {
+    return this.listSystemSessions();
+  }
+
+  async killSystem(sessionId: string): Promise<void> {
+    return this.terminate(sessionId);
+  }
+
+  async killSystemTerminal(pid: number): Promise<void> {
+    await gracefulKill(pid);
+    for (const [sessionId, p] of this.ttydPids) {
+      if (p === pid) {
+        this.ttydPids.delete(sessionId);
+        this.ttydPorts.delete(sessionId);
+      }
+    }
+    await this.persistTerminals();
+  }
+
+  getCapabilities(): SessionProviderCapabilities {
+    return {
+      provider: "terminal",
+      features: {
+        mouse: false,
+        resize: true,
+        capture: false,
+        webTerminal: true,
+        splitPanes: false,
+        tabs: false,
+        scrollback: true,
+        clipboard: true,
+        search: false,
+      },
+      platform: ["linux", "darwin", "win32"],
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Prereqs routes (ttyd only)
+// ---------------------------------------------------------------------------
+
+function createPrereqsRoutes() {
+  return new Elysia().get("/prereqs", () => ({
+    plugin: PLUGIN_NAME,
+    prerequisites: [
+      {
+        name: "ttyd",
+        kind: "binary",
+        present: (() => {
+          try {
+            return !!resolveBinary("ttyd");
+          } catch {
+            return false;
+          }
+        })(),
+        autoInstall: true,
+        manual: ttydManualInstall(),
+      },
+    ],
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// Plugin factory
+// ---------------------------------------------------------------------------
+
+const provider = new TerminalSessionProvider();
+
+const factory: VibePluginFactory = (_ctx: ProfileContext): VibePlugin => {
+  const lifecycle = createLifecycleHooks({
+    name: PLUGIN_NAME,
+    telemetryEventName: `${PLUGIN_NAME}.ready`,
+    onInit: async (services: HostServices) => {
+      new ProviderRegistry(services).registerProvider(
+        "session",
+        PROVIDER_NAME,
+        provider,
+      );
+      new TelemetryEmitter(PLUGIN_NAME, PLUGIN_VERSION, services).emit(
+        "session.provider.ready",
+        { provider: "terminal" },
+      );
+      await provider.init(services);
+    },
+    onShutdown: async () => {
+      await provider.shutdown({ reason: "shutdown" });
+    },
+    onNuke: async (_hostServices: HostServices, ctx) => {
+      if (ctx.dryRun) {
+        return { reaped: ["ttyd terminal servers + session-terminal storage"] };
+      }
+      const { terminalsReaped } = await provider.nuke();
+      return {
+        reaped: [
+          `${terminalsReaped} ttyd terminal server${terminalsReaped === 1 ? "" : "s"} + session-terminal storage`,
+        ],
+      };
+    },
+  });
+
+  return {
+    capabilities: {
+      storage: "rw",
+      subprocess: true,
+      telemetry: true,
+    },
+    name: PLUGIN_NAME,
+    version: PLUGIN_VERSION,
+    description:
+      "Direct ttyd session provider — a plain shell over ttyd with no multiplexer and no persisted session",
+    tags: ["backend", "provider"],
+    apiPrefix: "/api/session-terminal",
+    prerequisites: [
+      {
+        name: "ttyd",
+        kind: "binary",
+        requiresSudo: false,
+      },
+    ],
+    createRoutes: () => createPrereqsRoutes(),
+    onServerStart: lifecycle.onServerStart,
+    onServerStop: lifecycle.onServerStop,
+    onNuke: lifecycle.onNuke,
+  };
+};
+
+export default factory;
+
+export type {
+  SessionProvider,
+  SessionProviderCapabilities,
+  SessionConfig,
+  SessionInfo,
+  SessionStatus,
+  TerminalInfo,
+  HealthCheckResult,
+  SystemSessionInfo,
+  SystemTerminalInfo,
+};
