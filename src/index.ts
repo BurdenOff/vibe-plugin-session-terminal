@@ -30,6 +30,7 @@ import {
 import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 import { TelemetryEmitter } from "@vibecontrols/plugin-sdk/telemetry";
 import { ProviderRegistry } from "@vibecontrols/plugin-sdk/providers";
+import { ttydClientOptionArgs } from "./ttyd-options";
 import {
   installBinary,
   resolveBinary,
@@ -554,10 +555,7 @@ class TerminalSessionProvider implements SessionProvider {
         ttydCmd,
         "-i",
         TTYD_HOST,
-        "-t",
-        "fontSize=14",
-        "-t",
-        `theme={"background":"#1e1e1e","foreground":"#cccccc"}`,
+        ...ttydClientOptionArgs(),
         "--writable",
         "--port",
         String(assignedPort),
