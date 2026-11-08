@@ -9,7 +9,7 @@
 #
 # node-lib-release.yml runs a frozen install, `boff sanity --force` (format
 # check, lint, bun check, build with `tsc --emitDeclarationOnly`, tests), stamps
-# the version, rebuilds, checks the tarball and publishes with npm provenance
+# the version, rebuilds, checks the tarball and publishes (without provenance: this repository is private)
 # (these repositories are public). common-release-finalize.yml then waits until
 # npm actually serves the version, verifies the tarball digest, tags the
 # released commit and creates the GitHub Release.
@@ -60,7 +60,7 @@ jobs:
       package-name: '@vibecontrols/${{ github.event.repository.name }}'
       version: ${{ inputs.version || '' }}
       verify-command: ./node_modules/.bin/boff sanity --force
-      provenance: true
+      provenance: false # private repo: npm only accepts provenance from public source repositories
     secrets:
       NPM_TOKEN: ${{ secrets.NPMJS_VIBECONTROLS_TOKEN || secrets.NPM_TOKEN }}
 
