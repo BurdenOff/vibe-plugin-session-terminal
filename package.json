@@ -59,10 +59,10 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/algoshred/vibe-plugin-session-terminal.git"
+    "url": "git+https://github.com/Algoshred/vibe-plugin-session-terminal.git"
   },
   "bugs": {
-    "url": "https://github.com/algoshred/vibe-plugin-session-terminal/issues"
+    "url": "https://github.com/Algoshred/vibe-plugin-session-terminal/issues"
   },
   "homepage": "https://vibecontrols.com",
   "publishConfig": {
