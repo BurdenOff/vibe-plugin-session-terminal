@@ -1,4 +1,4 @@
-# vendored from algoshred/ci-workflows@c3f35eb994c2b554eb1a3c61b7ee12e2a687521c
+# vendored from algoshred/ci-workflows@fc7a4020603b24e4c857e636b4a13c2fb96e5352 # v2026.1123.1
 # source: actions/common/gitleaks-scan/action.yml. Do not edit: regenerate with scripts/vendor.ts in algoshred/ci-workflows.
 # gitleaks-scan: secret scan of the commits an event brings in AND of the net
 # change as it lands (BOFF-10449).
