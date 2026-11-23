@@ -28,7 +28,7 @@ permissions:
 jobs:
   npm-unpublish:
     name: NPM Unpublish
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_TRUSTED_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Configure npmjs auth
