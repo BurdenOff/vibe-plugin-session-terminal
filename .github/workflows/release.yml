@@ -1,4 +1,4 @@
-# vendored from algoshred/ci-workflows@c3f35eb994c2b554eb1a3c61b7ee12e2a687521c
+# vendored from algoshred/ci-workflows@fc7a4020603b24e4c857e636b4a13c2fb96e5352 # v2026.1123.1
 # source: templates/plugin/release.yml. Do not edit: regenerate with scripts/vendor.ts in algoshred/ci-workflows.
 # Release caller for a public vibe plugin (plan sections 8.3 and 10.7).
 #
@@ -9,7 +9,7 @@
 #
 # node-lib-release.yml runs a frozen install, `boff sanity --force` (format
 # check, lint, bun check, build with `tsc --emitDeclarationOnly`, tests), stamps
-# the version, rebuilds, checks the tarball and publishes (without provenance: this repository is private)
+# the version, rebuilds, checks the tarball and publishes with npm provenance
 # (these repositories are public). common-release-finalize.yml then waits until
 # npm actually serves the version, verifies the tarball digest, tags the
 # released commit and creates the GitHub Release.
@@ -60,7 +60,7 @@ jobs:
       package-name: '@vibecontrols/${{ github.event.repository.name }}'
       version: ${{ inputs.version || '' }}
       verify-command: ./node_modules/.bin/boff sanity --force
-      provenance: false # private repo: npm only accepts provenance from public source repositories
+      provenance: true
     secrets:
       NPM_TOKEN: ${{ secrets.NPMJS_VIBECONTROLS_TOKEN || secrets.NPM_TOKEN }}
 
