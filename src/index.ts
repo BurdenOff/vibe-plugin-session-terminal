@@ -33,6 +33,10 @@ import { TelemetryEmitter } from "@vibecontrols/plugin-sdk/telemetry";
 import { ProviderRegistry } from "@vibecontrols/plugin-sdk/providers";
 import { ttydClientOptionArgs } from "./ttyd-options";
 import {
+  sanitizeSessionEnvironment,
+  stripEnvironmentFromSession,
+} from "./env-security";
+import {
   installBinary,
   resolveBinary,
   type BinaryDownload,
@@ -305,7 +309,7 @@ function buildShellInvocation(shell: string, command?: string): string[] {
 // Provider
 // ---------------------------------------------------------------------------
 
-class TerminalSessionProvider implements SessionProvider {
+export class TerminalSessionProvider implements SessionProvider {
   readonly name = PROVIDER_NAME;
 
   private log: BoundLogger = new BoundLogger(undefined, PLUGIN_NAME);
@@ -317,6 +321,11 @@ class TerminalSessionProvider implements SessionProvider {
   private ttydPids: Map<string, number> = new Map();
   /** In-memory ttyd ports keyed by session id. */
   private ttydPorts: Map<string, number> = new Map();
+  /**
+   * In-memory-only sanitized environment per session.
+   * Never persisted to disk, logged, or returned in session metadata/responses.
+   */
+  private sessionEnvs: Map<string, Record<string, string>> = new Map();
 
   // -- lifecycle ----------------------------------------------------------
 
@@ -363,6 +372,7 @@ class TerminalSessionProvider implements SessionProvider {
       await this.persistTerminals();
       this.ttydPids.clear();
       this.ttydPorts.clear();
+      this.sessionEnvs.clear();
       return;
     }
     this.log.info("TerminalSessionProvider shutting down — stopping terminals");
@@ -370,6 +380,7 @@ class TerminalSessionProvider implements SessionProvider {
     for (const [sessionId] of this.ttydPids)
       stops.push(this.stopTerminal(sessionId));
     await Promise.allSettled(stops);
+    this.sessionEnvs.clear();
     try {
       await this.terminalsStore?.delete();
     } catch {
@@ -395,6 +406,7 @@ class TerminalSessionProvider implements SessionProvider {
     } catch {
       /* ignore */
     }
+    this.sessionEnvs.clear();
     return { terminalsReaped };
   }
 
@@ -402,18 +414,22 @@ class TerminalSessionProvider implements SessionProvider {
 
   private async loadSessions(): Promise<SessionInfo[]> {
     if (!this.sessionsStore) return [];
-    return (await this.sessionsStore.get()) ?? [];
+    const sessions = (await this.sessionsStore.get()) ?? [];
+    return sessions.map((s) => stripEnvironmentFromSession(s));
   }
 
   private async saveSessions(sessions: SessionInfo[]): Promise<void> {
-    await this.sessionsStore?.set(sessions);
+    await this.sessionsStore?.set(
+      sessions.map((s) => stripEnvironmentFromSession(s)),
+    );
   }
 
   private async saveSession(session: SessionInfo): Promise<void> {
+    const safeSession = stripEnvironmentFromSession(session);
     const sessions = await this.loadSessions();
-    const idx = sessions.findIndex((s) => s.id === session.id);
-    if (idx >= 0) sessions[idx] = session;
-    else sessions.push(session);
+    const idx = sessions.findIndex((s) => s.id === safeSession.id);
+    if (idx >= 0) sessions[idx] = safeSession;
+    else sessions.push(safeSession);
     await this.saveSessions(sessions);
   }
 
@@ -467,11 +483,15 @@ class TerminalSessionProvider implements SessionProvider {
   // -- SessionProvider: lifecycle ----------------------------------------
 
   async create(config: SessionConfig): Promise<SessionInfo> {
+    const sanitizedEnv = sanitizeSessionEnvironment(config.environment);
     const id = config.id?.trim() || generateId();
     const existing = await this.getInfo(id);
     if (existing) {
+      if (sanitizedEnv) {
+        this.sessionEnvs.set(id, sanitizedEnv);
+      }
       this.log.debug("create: session already exists, returning", { id });
-      return existing;
+      return stripEnvironmentFromSession(existing);
     }
     const session: SessionInfo = {
       id,
@@ -484,15 +504,18 @@ class TerminalSessionProvider implements SessionProvider {
       createdAt: nowISO(),
       metadata: {
         shell: resolveShell(config.shell),
-        environment: config.environment ?? {},
       },
     };
+    if (sanitizedEnv) {
+      this.sessionEnvs.set(id, sanitizedEnv);
+    }
     await this.saveSession(session);
     this.log.info("Terminal session created", { id, name: session.name });
     return session;
   }
 
   async terminate(sessionId: string): Promise<void> {
+    this.sessionEnvs.delete(sessionId);
     await this.stopTerminal(sessionId);
     const sessions = await this.loadSessions();
     await this.saveSessions(sessions.filter((s) => s.id !== sessionId));
@@ -552,11 +575,10 @@ class TerminalSessionProvider implements SessionProvider {
     ]) {
       if (v in ttydEnv) delete ttydEnv[v];
     }
-    const sessionEnv = (session.metadata?.environment ?? {}) as Record<
-      string,
-      string
-    >;
-    for (const [k, val] of Object.entries(sessionEnv)) ttydEnv[k] = val;
+    const sessionEnv = this.sessionEnvs.get(sessionId);
+    if (sessionEnv) {
+      for (const [k, val] of Object.entries(sessionEnv)) ttydEnv[k] = val;
+    }
 
     const ttydCmd = await ensureTtydBinary(this.log);
 
