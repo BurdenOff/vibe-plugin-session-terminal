@@ -12,6 +12,7 @@
  * Selected by the backend when a session's `terminalProvider` resolves to
  * `session-terminal` (the workspace svc maps `SessionType.TERMINAL` to it).
  */
+import { readFileSync } from "node:fs";
 import { Elysia } from "elysia";
 import type {
   HostServices,
@@ -240,7 +241,22 @@ const TTYD_SUBPROTOCOLS: readonly string[] = ["tty"];
 // ---------------------------------------------------------------------------
 
 const PLUGIN_NAME = "session-terminal";
-const PLUGIN_VERSION = "2026.608.1";
+function readPackageVersion(): string {
+  try {
+    const pkgPath = new URL("../package.json", import.meta.url);
+    const parsed = JSON.parse(readFileSync(pkgPath, "utf-8")) as {
+      version?: unknown;
+    };
+    if (typeof parsed.version === "string" && parsed.version.trim()) {
+      return parsed.version.trim();
+    }
+  } catch {
+    /* fallback below if package.json is unavailable */
+  }
+  return "0.0.0";
+}
+
+const PLUGIN_VERSION = readPackageVersion();
 const PROVIDER_NAME = "session-terminal";
 const STORAGE_NAMESPACE = "session-terminal";
 const STORAGE_KEY_SESSIONS = "sessions";
