@@ -3,7 +3,7 @@
   "version": "2026.608.1",
   "type": "module",
   "main": "./dist/index.js",
-  "description": "Direct ttyd session provider plugin for VibeControls Agent \u2014 a plain shell over ttyd with no multiplexer and no persisted session",
+  "description": "Direct ttyd session provider plugin for VibeControls Agent — a plain shell over ttyd with no multiplexer and no persisted session",
   "engines": {
     "bun": ">=1.4.4"
   },
