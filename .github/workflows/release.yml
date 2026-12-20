@@ -70,6 +70,7 @@ jobs:
       contents: read
       id-token: write
     with:
+      runs-on: ${{ vars.LINUX_TRUSTED_RUNNER || 'ubuntu-latest' }}
       # Every plugin publishes as @vibecontrols/<repository name>; the release
       # fails if package.json says otherwise.
       package-name: '@vibecontrols/${{ github.event.repository.name }}'
@@ -93,6 +94,7 @@ jobs:
     permissions:
       contents: write
     with:
+      runs-on: ${{ vars.LINUX_TRUSTED_RUNNER || 'ubuntu-latest' }}
       registry: npm
       package-name: ${{ needs.publish.outputs.package-name }}
       version: ${{ needs.publish.outputs.version }}

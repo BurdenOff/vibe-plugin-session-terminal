@@ -37,17 +37,21 @@ jobs:
     permissions:
       contents: read
       checks: write
+    with:
+      runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
 
   security:
     uses: ./.github/workflows/ci-workflows--common-security-scan.yml
     permissions:
       contents: read
+    with:
+      runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
 
   pr-gate:
     name: PR Gate
     if: always()
     needs: [checks, security]
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions: {}
     steps:
