@@ -12,7 +12,7 @@
  * Selected by the backend when a session's `terminalProvider` resolves to
  * `session-terminal` (the workspace svc maps `SessionType.TERMINAL` to it).
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { Elysia } from "elysia";
 import type {
   HostServices,
@@ -31,16 +31,22 @@ import {
 import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 import { TelemetryEmitter } from "@vibecontrols/plugin-sdk/telemetry";
 import { ProviderRegistry } from "@vibecontrols/plugin-sdk/providers";
-import { ttydClientOptionArgs } from "./ttyd-options";
+import {
+  TTYD_DOWNLOADS,
+  TTYD_WINDOWS_CACHE_NAME,
+  TTYD_WINDOWS_VERSION,
+  ttydClientOptionArgs,
+  ttydManualInstall,
+  ttydServerOptionArgs,
+} from "./ttyd-options";
 import {
   sanitizeSessionEnvironment,
   stripEnvironmentFromSession,
 } from "./env-security";
 import {
+  cachedBinaryPath,
   installBinary,
   resolveBinary,
-  type BinaryDownload,
-  type ToolPlatform,
 } from "@vibecontrols/plugin-sdk/install";
 
 // ---------------------------------------------------------------------------
@@ -180,45 +186,38 @@ interface PersistedTerminal {
 // ttyd binary resolution (mirrors the tmux/wezterm providers)
 // ---------------------------------------------------------------------------
 
-const TTYD_DOWNLOADS: Partial<Record<ToolPlatform, BinaryDownload>> = {
-  "linux-x64": {
-    url: "https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.x86_64",
-    archive: "raw",
-  },
-  "linux-arm64": {
-    url: "https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.aarch64",
-    archive: "raw",
-  },
-  "win32-x64": {
-    url: "https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.win32.exe",
-    archive: "raw",
-  },
-};
-
-function ttydManualInstall(): string {
-  if (process.platform === "darwin")
-    return "Install ttyd with: brew install ttyd";
-  if (process.platform === "win32")
-    return "Install ttyd from https://github.com/tsl0922/ttyd/releases";
-  return "Install ttyd with your package manager (e.g. apt install ttyd) or from https://github.com/tsl0922/ttyd/releases";
+/**
+ * Resolve the platform-appropriate ttyd binary without downloading. On Windows,
+ * only the pinned 1.7.3 cache entry is accepted so a crashing 1.7.4-1.7.7
+ * build on PATH or in the shared `ttyd` cache is never picked up (BOFF-33902).
+ */
+function findTtydBinary(): string | null {
+  if (process.platform === "win32") {
+    const pinned = cachedBinaryPath(TTYD_WINDOWS_CACHE_NAME, "ttyd");
+    return existsSync(pinned) ? pinned : null;
+  }
+  return resolveBinary("ttyd");
 }
 
 /**
- * Resolve, or auto-install, the ttyd binary. Prefers the provider-managed
- * cache (absolute path), then PATH, otherwise downloads the static binary.
- * Resolving up front makes a missing binary an actionable error instead of an
- * opaque ENOENT raised only after the session was created on the agent.
+ * Resolve, or auto-install, the ttyd binary. Resolving up front makes a
+ * missing binary an actionable error instead of an opaque ENOENT raised only
+ * after the session was created on the agent.
  */
 async function ensureTtydBinary(log?: BoundLogger): Promise<string> {
-  const existing = resolveBinary("ttyd");
+  const existing = findTtydBinary();
   if (existing) return existing;
 
   log?.info("ttyd not found — attempting auto-install");
   try {
+    const isWin = process.platform === "win32";
     const installed = await installBinary({
-      name: "ttyd",
+      name: isWin ? TTYD_WINDOWS_CACHE_NAME : "ttyd",
+      binaryName: "ttyd",
       downloads: TTYD_DOWNLOADS,
-      versionMatcher: "ttyd version",
+      versionMatcher: isWin
+        ? `ttyd version ${TTYD_WINDOWS_VERSION.replace(/\./g, "\\.")}\\b`
+        : "ttyd version",
       log: {
         info: (msg) => log?.info(msg),
         warn: (msg) => log?.warn(msg),
@@ -354,7 +353,7 @@ export class TerminalSessionProvider implements SessionProvider {
     });
 
     try {
-      const path = resolveBinary("ttyd");
+      const path = findTtydBinary();
       if (path) this.log.info("ttyd detected", { path });
       else
         this.log.warn("ttyd not found — will auto-install on first terminal");
@@ -593,6 +592,7 @@ export class TerminalSessionProvider implements SessionProvider {
         ttydCmd,
         "-i",
         TTYD_HOST,
+        ...ttydServerOptionArgs(),
         ...ttydClientOptionArgs(),
         "--writable",
         "--port",
@@ -811,9 +811,12 @@ export class TerminalSessionProvider implements SessionProvider {
     let ok = true;
     let message: string | undefined;
     try {
-      if (!resolveBinary("ttyd")) {
+      if (!findTtydBinary()) {
         ok = false;
-        message = "ttyd not installed (will auto-install on first terminal)";
+        message =
+          process.platform === "win32"
+            ? `ttyd ${TTYD_WINDOWS_VERSION} not installed (will auto-install on first terminal; one viewer per session on Windows — use a WezTerm session for multiple viewers)`
+            : "ttyd not installed (will auto-install on first terminal)";
       }
     } catch {
       /* ignore */
@@ -913,7 +916,7 @@ function createPrereqsRoutes() {
         kind: "binary",
         present: (() => {
           try {
-            return !!resolveBinary("ttyd");
+            return !!findTtydBinary();
           } catch {
             return false;
           }
