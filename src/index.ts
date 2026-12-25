@@ -931,7 +931,15 @@ function createPrereqsRoutes() {
 
 const provider = new TerminalSessionProvider();
 
-const factory: VibePluginFactory = (_ctx: ProfileContext): VibePlugin => {
+/**
+ * Plugin Contract v2 factory. The agent looks for a named `createPlugin`
+ * export (or `default.createPlugin`); a bare default-exported function is not
+ * recognised, which is why 2026.1220.1 failed to load with "does not export a
+ * valid createPlugin(ctx) factory" (BOFF-33914).
+ */
+export const createPlugin: VibePluginFactory = (
+  _ctx: ProfileContext,
+): VibePlugin => {
   const lifecycle = createLifecycleHooks({
     name: PLUGIN_NAME,
     telemetryEventName: `${PLUGIN_NAME}.ready`,
@@ -989,7 +997,7 @@ const factory: VibePluginFactory = (_ctx: ProfileContext): VibePlugin => {
   };
 };
 
-export default factory;
+export default createPlugin;
 
 export type {
   SessionProvider,
