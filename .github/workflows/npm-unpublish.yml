@@ -39,7 +39,8 @@ permissions:
 jobs:
   npm-unpublish:
     name: NPM Unpublish
-    runs-on: ${{ vars.LINUX_TRUSTED_RUNNER || 'ubuntu-latest' }}
+    # Self-hosted runners only while the repository is private: the runner groups refuse public repositories, so a public run goes to GitHub-hosted runners (BOFF-36147).
+    runs-on: ${{ !github.event.repository.private && 'ubuntu-latest' || vars.LINUX_TRUSTED_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Hand the request to an npm owner

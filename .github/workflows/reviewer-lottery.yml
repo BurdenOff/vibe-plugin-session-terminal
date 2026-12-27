@@ -28,7 +28,8 @@ jobs:
     name: Assign Reviewers
     # Bots (Dependabot, release bots) do not need human reviewers (BOFF-10423).
     if: github.event.pull_request.user.type != 'Bot'
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
+    # Self-hosted runners only while the repository is private: the runner groups refuse public repositories, so a public run goes to GitHub-hosted runners (BOFF-36147).
+    runs-on: ${{ !github.event.repository.private && 'ubuntu-latest' || vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read # read .github/reviewer-lottery.yml from the base branch
