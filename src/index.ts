@@ -38,7 +38,9 @@ import {
   ttydClientOptionArgs,
   ttydManualInstall,
   ttydServerOptionArgs,
+  usesViewerFanout,
 } from "./ttyd-options";
+import { startTtydFanout, type TtydFanout } from "./ttyd-fanout";
 import {
   sanitizeSessionEnvironment,
   stripEnvironmentFromSession,
@@ -179,7 +181,10 @@ interface SessionProvider {
 /** Persisted terminal handle keyed by session id. */
 interface PersistedTerminal {
   pid: number;
+  /** The port the agent dials (the viewer fan-out's on Windows). */
   port: number;
+  /** Windows: the port ttyd itself listens on behind the fan-out (BOFF-33902). */
+  upstreamPort?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -321,6 +326,13 @@ export class TerminalSessionProvider implements SessionProvider {
   /** In-memory ttyd ports keyed by session id. */
   private ttydPorts: Map<string, number> = new Map();
   /**
+   * Windows only (BOFF-33902): the port ttyd listens on behind the viewer
+   * fan-out, and the fan-out itself, keyed by session id. `ttydPorts` then
+   * holds the fan-out's port, which is what the agent dials.
+   */
+  private upstreamPorts: Map<string, number> = new Map();
+  private fanouts: Map<string, TtydFanout> = new Map();
+  /**
    * In-memory-only sanitized environment per session.
    * Never persisted to disk, logged, or returned in session metadata/responses.
    */
@@ -369,6 +381,11 @@ export class TerminalSessionProvider implements SessionProvider {
     if (context?.reason === "reload") {
       this.log.info("Hot-reload: preserving ttyd processes");
       await this.persistTerminals();
+      // The fan-outs live in this module instance; the reloaded one starts
+      // them again from the persisted ports (reconcile).
+      for (const fanout of this.fanouts.values()) fanout.stop();
+      this.fanouts.clear();
+      this.upstreamPorts.clear();
       this.ttydPids.clear();
       this.ttydPorts.clear();
       this.sessionEnvs.clear();
@@ -437,7 +454,12 @@ export class TerminalSessionProvider implements SessionProvider {
     const record: Record<string, PersistedTerminal> = {};
     for (const [sessionId, pid] of this.ttydPids) {
       const port = this.ttydPorts.get(sessionId);
-      if (port !== undefined) record[sessionId] = { pid, port };
+      const upstreamPort = this.upstreamPorts.get(sessionId);
+      if (port !== undefined)
+        record[sessionId] =
+          upstreamPort === undefined
+            ? { pid, port }
+            : { pid, port, upstreamPort };
     }
     await this.terminalsStore.set(record);
   }
@@ -446,12 +468,63 @@ export class TerminalSessionProvider implements SessionProvider {
   private async reconcile(): Promise<void> {
     const persisted = (await this.terminalsStore?.get()) ?? {};
     for (const [sessionId, t] of Object.entries(persisted)) {
-      if (t && typeof t.pid === "number" && isProcessAlive(t.pid)) {
-        this.ttydPids.set(sessionId, t.pid);
-        this.ttydPorts.set(sessionId, t.port);
+      if (!t || typeof t.pid !== "number" || !isProcessAlive(t.pid)) continue;
+      if (typeof t.upstreamPort === "number") {
+        // A Windows terminal from before a reload: open its viewer fan-out
+        // again on the port the agent knows.
+        try {
+          this.fanouts.set(
+            sessionId,
+            this.openFanout(sessionId, t.port, t.upstreamPort),
+          );
+          this.upstreamPorts.set(sessionId, t.upstreamPort);
+        } catch (err) {
+          this.log.warn(
+            "Could not reopen the terminal for viewers; stopping it",
+            {
+              sessionId,
+              port: t.port,
+              error: err instanceof Error ? err.message : String(err),
+            },
+          );
+          await gracefulKill(t.pid);
+          continue;
+        }
       }
+      this.ttydPids.set(sessionId, t.pid);
+      this.ttydPorts.set(sessionId, t.port);
     }
     await this.persistTerminals();
+  }
+
+  /** Forget a terminal's process and ports, and close its viewer fan-out. */
+  private dropTerminal(sessionId: string): void {
+    this.fanouts.get(sessionId)?.stop();
+    this.fanouts.delete(sessionId);
+    this.upstreamPorts.delete(sessionId);
+    this.ttydPids.delete(sessionId);
+    this.ttydPorts.delete(sessionId);
+  }
+
+  /** The shared-screen fan-out in front of a Windows ttyd (BOFF-33902). */
+  private openFanout(
+    sessionId: string,
+    port: number,
+    upstreamPort: number,
+  ): TtydFanout {
+    return startTtydFanout({
+      host: TTYD_HOST,
+      port,
+      upstreamHost: TTYD_HOST,
+      upstreamPort,
+      wsPath: TTYD_WS_PATH,
+      subprotocol: TTYD_SUBPROTOCOLS[0] ?? "tty",
+      log: {
+        info: (message, data) =>
+          this.log.debug(message, { sessionId, ...data }),
+        warn: (message, data) => this.log.warn(message, { sessionId, ...data }),
+      },
+    });
   }
 
   private async requireSession(sessionId: string): Promise<SessionInfo> {
@@ -465,8 +538,7 @@ export class TerminalSessionProvider implements SessionProvider {
     const port = this.ttydPorts.get(sessionId);
     if (pid === undefined || port === undefined) return null;
     if (!isProcessAlive(pid)) {
-      this.ttydPids.delete(sessionId);
-      this.ttydPorts.delete(sessionId);
+      this.dropTerminal(sessionId);
       return null;
     }
     return {
@@ -545,12 +617,21 @@ export class TerminalSessionProvider implements SessionProvider {
       return existing;
     }
 
-    const inUsePorts = [...this.ttydPorts.values()];
+    const inUsePorts = [
+      ...this.ttydPorts.values(),
+      ...this.upstreamPorts.values(),
+    ];
     const scanStart = inUsePorts.length
       ? Math.max(TTYD_BASE_PORT, Math.max(...inUsePorts) + 1)
       : TTYD_BASE_PORT;
     const assignedPort =
       port ?? (await findAvailablePort(scanStart, TTYD_PORT_RANGE));
+    // Windows: ttyd listens on a port of its own and the viewer fan-out takes
+    // the port the agent dials, so every viewer shares the one shell.
+    const fanoutNeeded = usesViewerFanout();
+    const ttydPort = fanoutNeeded
+      ? await findAvailablePort(assignedPort + 1, TTYD_PORT_RANGE)
+      : assignedPort;
 
     const shell = resolveShell(
       (session.metadata?.shell as string | undefined) ?? undefined,
@@ -596,7 +677,7 @@ export class TerminalSessionProvider implements SessionProvider {
         ...ttydClientOptionArgs(),
         "--writable",
         "--port",
-        String(assignedPort),
+        String(ttydPort),
         ...invocation,
       ],
       {
@@ -643,6 +724,27 @@ export class TerminalSessionProvider implements SessionProvider {
       );
     }
 
+    if (fanoutNeeded) {
+      try {
+        this.fanouts.set(
+          sessionId,
+          this.openFanout(sessionId, assignedPort, ttydPort),
+        );
+      } catch (err) {
+        await gracefulKill(child.pid);
+        const cause = err instanceof Error ? err.message : String(err);
+        this.log.error("Could not open the terminal for viewers", {
+          sessionId,
+          port: assignedPort,
+          error: cause,
+        });
+        throw new Error(
+          `Could not open the terminal on port ${assignedPort} (${cause}). Start the session again; if this repeats, another program holds the port: restart the agent.`,
+          { cause: err },
+        );
+      }
+      this.upstreamPorts.set(sessionId, ttydPort);
+    }
     this.ttydPids.set(sessionId, child.pid);
     this.ttydPorts.set(sessionId, assignedPort);
     await this.persistTerminals();
@@ -677,9 +779,9 @@ export class TerminalSessionProvider implements SessionProvider {
       return;
     }
     this.log.info("Stopping ttyd terminal", { sessionId, pid });
+    this.fanouts.get(sessionId)?.stop();
     await gracefulKill(pid);
-    this.ttydPids.delete(sessionId);
-    this.ttydPorts.delete(sessionId);
+    this.dropTerminal(sessionId);
     await this.persistTerminals();
 
     const session = await this.getInfo(sessionId);
@@ -815,7 +917,7 @@ export class TerminalSessionProvider implements SessionProvider {
         ok = false;
         message =
           process.platform === "win32"
-            ? `ttyd ${TTYD_WINDOWS_VERSION} not installed (will auto-install on first terminal; one viewer per session on Windows — use a WezTerm session for multiple viewers)`
+            ? `ttyd ${TTYD_WINDOWS_VERSION} not installed (will auto-install on first terminal)`
             : "ttyd not installed (will auto-install on first terminal)";
       }
     } catch {
@@ -828,8 +930,7 @@ export class TerminalSessionProvider implements SessionProvider {
     let cleaned = 0;
     for (const [sessionId, pid] of [...this.ttydPids]) {
       if (!isProcessAlive(pid)) {
-        this.ttydPids.delete(sessionId);
-        this.ttydPorts.delete(sessionId);
+        this.dropTerminal(sessionId);
         const session = await this.getInfo(sessionId);
         if (session) {
           session.terminal = undefined;
@@ -875,11 +976,8 @@ export class TerminalSessionProvider implements SessionProvider {
 
   async killSystemTerminal(pid: number): Promise<void> {
     await gracefulKill(pid);
-    for (const [sessionId, p] of this.ttydPids) {
-      if (p === pid) {
-        this.ttydPids.delete(sessionId);
-        this.ttydPorts.delete(sessionId);
-      }
+    for (const [sessionId, p] of [...this.ttydPids]) {
+      if (p === pid) this.dropTerminal(sessionId);
     }
     await this.persistTerminals();
   }

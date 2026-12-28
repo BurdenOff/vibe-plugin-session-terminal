@@ -6,6 +6,7 @@ import {
   ttydClientOptionArgs,
   ttydManualInstall,
   ttydServerOptionArgs,
+  usesViewerFanout,
 } from "./ttyd-options";
 
 /**
@@ -76,17 +77,25 @@ describe("BOFF-33902: pinned ttyd downloads and Windows single-viewer guard", ()
     );
   });
 
-  it("caps Windows sessions to one viewer (-m 1) and leaves Linux/macOS unchanged", () => {
+  it("runs ttyd with one client on Windows and leaves Linux/macOS unchanged", () => {
     expect(ttydServerOptionArgs("win32")).toEqual(["-m", "1"]);
     expect(ttydServerOptionArgs("linux")).toEqual([]);
     expect(ttydServerOptionArgs("darwin")).toEqual([]);
   });
 
-  it("gives actionable Windows manual-install guidance naming 1.7.3 and the one-viewer limit", () => {
+  it("shares one shell between viewers through the fan-out on Windows only (BOFF-33902)", () => {
+    expect(usesViewerFanout("win32")).toBe(true);
+    expect(usesViewerFanout("linux")).toBe(false);
+    expect(usesViewerFanout("darwin")).toBe(false);
+  });
+
+  it("gives actionable Windows manual-install guidance naming 1.7.3 and the builds to avoid", () => {
     const msg = ttydManualInstall("win32");
     expect(msg).toContain(TTYD_WINDOWS_VERSION);
-    expect(msg).toContain("one viewer");
-    expect(msg).toContain("WezTerm");
+    expect(msg).toContain("1.7.4-1.7.7");
+    // Several viewers work on Windows now: no advice to switch providers.
+    expect(msg).not.toContain("one viewer");
     expect(ttydManualInstall("linux")).toContain(TTYD_LINUX_VERSION);
+    expect(ttydManualInstall("darwin")).toContain("brew install ttyd");
   });
 });

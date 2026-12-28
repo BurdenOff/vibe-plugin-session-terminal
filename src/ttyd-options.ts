@@ -65,13 +65,25 @@ export function ttydClientOptionArgs(): string[] {
 
 /**
  * Extra ttyd server flags for the current platform. On Windows, ttyd 1.7.3
- * drops or crashes when a second viewer connects while the first receives
- * output, so cap each TERMINAL session to one client (`-m 1`).
+ * drops or crashes when a second client connects while the first receives
+ * output, so it takes one client (`-m 1`): the viewer fan-out (ttyd-fanout.ts)
+ * is that client and shares the shell with every viewer.
  */
 export function ttydServerOptionArgs(
   platform: NodeJS.Platform = process.platform,
 ): string[] {
   return platform === "win32" ? ["-m", "1"] : [];
+}
+
+/**
+ * True where viewers reach ttyd through the shared-screen fan-out instead of
+ * directly (BOFF-33902): Windows only. Linux and macOS keep plain ttyd, where
+ * each viewer gets its own shell as before.
+ */
+export function usesViewerFanout(
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return platform === "win32";
 }
 
 /** Actionable manual-install guidance for the current platform. */
@@ -80,6 +92,6 @@ export function ttydManualInstall(
 ): string {
   if (platform === "darwin") return "Install ttyd with: brew install ttyd";
   if (platform === "win32")
-    return `Download ttyd ${TTYD_WINDOWS_VERSION} (not 1.7.4-1.7.7, which crash on connect) from https://github.com/tsl0922/ttyd/releases/tag/${TTYD_WINDOWS_VERSION}. Windows TERMINAL sessions allow one viewer at a time; use a WezTerm session for multiple viewers.`;
+    return `Download ttyd ${TTYD_WINDOWS_VERSION} (not 1.7.4-1.7.7, which crash on connect) from https://github.com/tsl0922/ttyd/releases/tag/${TTYD_WINDOWS_VERSION}.`;
   return `Install ttyd with your package manager (e.g. apt install ttyd) or from https://github.com/tsl0922/ttyd/releases/tag/${TTYD_LINUX_VERSION}`;
 }
