@@ -92,10 +92,24 @@ export const FANOUT_CLOSE = {
 } as const;
 
 type Frame = Uint8Array;
-type ViewerData = { id: number };
+/**
+ * `overflow` marks a viewer that arrived over the cap: it is accepted only to
+ * read why it cannot join (BOFF-37078) and is never counted or joined.
+ */
+type ViewerData = { id: number; overflow: boolean };
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+
+/**
+ * An output frame that prints `reason` as its own line in the viewer's
+ * terminal. ttyd's page shows only "Connection Closed" on a close and never
+ * the close reason, so the reason is written into the terminal first
+ * (BOFF-37078).
+ */
+export function noticeFrame(reason: string): Frame {
+  return encoder.encode(`0\r\n\x1b[1;33m${reason}\x1b[0m\r\n`);
+}
 
 function toFrame(data: string | ArrayBuffer | ArrayBufferView): Frame {
   if (typeof data === "string") return encoder.encode(data);
@@ -207,8 +221,10 @@ export function startTtydFanout(options: TtydFanoutOptions): TtydFanout {
   };
 
   const closeViewers = (code: number, reason: string): void => {
+    const notice = noticeFrame(reason);
     for (const viewer of [...viewers]) {
       try {
+        viewer.send(notice);
         viewer.close(code, reason);
       } catch {
         /* already closed */
@@ -300,10 +316,12 @@ export function startTtydFanout(options: TtydFanoutOptions): TtydFanout {
               status: 400,
             },
           );
-        if (viewers.size >= maxViewers)
-          return new Response(FANOUT_CLOSE.tooManyViewers, { status: 503 });
+        // A viewer over the cap is still accepted, only to read why it cannot
+        // join: a refused upgrade (HTTP 503) shows nothing in ttyd's page and
+        // makes it reconnect in a loop (BOFF-37078).
+        const overflow = viewers.size >= maxViewers;
         const upgraded = srv.upgrade(req, {
-          data: { id: nextViewerId++ },
+          data: { id: nextViewerId++, overflow },
           headers: { "Sec-WebSocket-Protocol": options.subprotocol },
         });
         return upgraded
@@ -330,6 +348,18 @@ export function startTtydFanout(options: TtydFanoutOptions): TtydFanout {
     },
     websocket: {
       open(ws) {
+        if (ws.data.overflow) {
+          log?.info("Terminal viewer refused: too many viewers", {
+            viewer: ws.data.id,
+            viewers: viewers.size,
+          });
+          ws.send(noticeFrame(FANOUT_CLOSE.tooManyViewers));
+          // 1000, not 1013: ttyd reconnects at once on any other code, which
+          // would hit the cap again and again. On 1000 it offers "Press
+          // Enter to Reconnect", which works once another tab is closed.
+          ws.close(1000, FANOUT_CLOSE.tooManyViewers);
+          return;
+        }
         cancelIdle();
         viewers.add(ws);
         // A viewer that joins a running shell sees what the others see.
@@ -342,6 +372,8 @@ export function startTtydFanout(options: TtydFanoutOptions): TtydFanout {
         });
       },
       message(ws, message) {
+        // A refused viewer never reaches the shell.
+        if (ws.data.overflow) return;
         const frame = toFrame(message);
         const kind = frame[0];
         if (kind === CLIENT_HANDSHAKE) {
@@ -367,6 +399,7 @@ export function startTtydFanout(options: TtydFanoutOptions): TtydFanout {
         });
       },
       close(ws) {
+        if (ws.data.overflow) return;
         viewers.delete(ws);
         log?.info("Terminal viewer left", {
           viewer: ws.data.id,
