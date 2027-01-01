@@ -4,6 +4,7 @@ import {
   FANOUT_CLOSE,
   ReplayBuffer,
   handshakeToResize,
+  noticeFrame,
   startTtydFanout,
   type TtydFanout,
 } from "./ttyd-fanout";
@@ -248,6 +249,9 @@ describe("startTtydFanout", () => {
     const [ca, cb] = await Promise.all([a.closed, b.closed]);
     expect(ca).toEqual({ code: 1000, reason: FANOUT_CLOSE.terminalEnded });
     expect(cb.reason).toBe(FANOUT_CLOSE.terminalEnded);
+    const ended = text(noticeFrame(FANOUT_CLOSE.terminalEnded));
+    expect(a.frames.at(-1)).toBe(ended);
+    expect(b.frames.at(-1)).toBe(ended);
 
     const c = await connectViewer(f.port);
     c.ws.send(frame('{"columns":80,"rows":24}'));
@@ -265,23 +269,62 @@ describe("startTtydFanout", () => {
     const closed = await a.closed;
     expect(closed.code).toBe(1011);
     expect(closed.reason).toBe(FANOUT_CLOSE.terminalUnavailable);
+    // ttyd's page never shows a close reason, so it is printed first.
+    expect(a.frames).toContain(
+      text(noticeFrame(FANOUT_CLOSE.terminalUnavailable)),
+    );
     expect(f.viewerCount()).toBe(0);
   });
 
-  it("refuses more viewers than the cap with a reason", async () => {
+  it("tells a viewer over the cap why, in its terminal, and closes it normally", async () => {
     const f = start({ maxViewers: 1 });
-    await connectViewer(f.port);
-    const res = await fetch(`http://127.0.0.1:${f.port}/ws`, {
-      headers: {
-        upgrade: "websocket",
-        connection: "Upgrade",
-        "sec-websocket-key": randomWebSocketKey(),
-        "sec-websocket-version": "13",
-        "sec-websocket-protocol": "tty",
-      },
+    const a = await connectViewer(f.port);
+    a.ws.send(frame('{"columns":80,"rows":24}'));
+    await until(() => f.upstreamOpen());
+
+    const over = await connectViewer(f.port);
+    // 1000, so ttyd offers "Press Enter to Reconnect" instead of a loop.
+    expect(await over.closed).toEqual({
+      code: 1000,
+      reason: FANOUT_CLOSE.tooManyViewers,
     });
-    expect(res.status).toBe(503);
-    expect(await res.text()).toBe(FANOUT_CLOSE.tooManyViewers);
+    // The reason is printed in the terminal; no title, preferences or output
+    // of the shared shell reach the refused viewer.
+    expect(over.frames).toEqual([
+      text(noticeFrame(FANOUT_CLOSE.tooManyViewers)),
+    ]);
+    expect(f.viewerCount()).toBe(1);
+    expect(ttyd!.connections.length).toBe(1);
+
+    // After a tab closes, the next try joins.
+    a.ws.close();
+    await a.closed;
+    const next = await connectViewer(f.port);
+    await until(() => next.frames.includes("1title"));
+    expect(f.viewerCount()).toBe(1);
+  });
+
+  it("never lets a refused viewer reach the shell or end it", async () => {
+    const f = start({ maxViewers: 1, idleCloseMs: 50 });
+    const a = await connectViewer(f.port);
+    a.ws.send(frame('{"columns":80,"rows":24}'));
+    await until(() => ttyd!.received[0]?.length === 1);
+
+    const ws = new WebSocket(`ws://127.0.0.1:${f.port}/ws`, ["tty"]);
+    ws.binaryType = "arraybuffer";
+    const closed = new Promise<void>((resolve) =>
+      ws.addEventListener("close", () => resolve()),
+    );
+    ws.addEventListener("open", () => {
+      ws.send(frame("0rm -rf typed-by-a-refused-viewer\r"));
+    });
+    await closed;
+    await Bun.sleep(120);
+    // Only the first viewer's handshake reached ttyd, and the shell is still
+    // open for it although the refused viewer left.
+    expect(ttyd!.received[0]).toEqual(['{"columns":80,"rows":24}']);
+    expect(f.upstreamOpen()).toBe(true);
+    expect(f.viewerCount()).toBe(1);
   });
 
   it("refuses a WebSocket without ttyd's sub-protocol", async () => {
@@ -334,6 +377,12 @@ describe("startTtydFanout", () => {
 });
 
 describe("handshakeToResize", () => {
+  it("prints a notice as its own highlighted output line", () => {
+    expect(text(noticeFrame("The terminal ended"))).toBe(
+      "0\r\n\x1b[1;33mThe terminal ended\x1b[0m\r\n",
+    );
+  });
+
   it("turns a handshake into a resize frame", () => {
     expect(
       text(
